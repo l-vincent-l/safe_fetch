@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "fr-FR"
+
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  path_filters:
+    - "!mix.lock"
+
+  path_instructions:
+    - path: "lib/**/*.ex"
+      instructions: |
+        - Vérifier les idiomes Elixir, les `@spec`, et les retours `{:ok, _} | {:error, _}`.
+        - Vérifier la sécurité SSRF : blocage de toutes les plages IPv4/IPv6
+          privées/réservées (y compris IPv4-mapped et NAT64), pinning de l'adresse
+          IP résolue pour éviter le DNS rebinding, re-vérification à chaque
+          redirection, bornage strict du timeout (DNS inclus) et de la taille max,
+          fermeture systématique des connexions Mint.
+    - path: "test/**/*.exs"
+      instructions: |
+        - Vérifier la couverture des vecteurs SSRF (IP privées, IPv6 mappées,
+          redirections vers loopback/metadata, DNS bloquant, timeout global,
+          dépassement de taille, boucle de redirections).
+        - Ne pas utiliser `Process.sleep/1` dans les tests.
+
+chat:
+  auto_reply: true
