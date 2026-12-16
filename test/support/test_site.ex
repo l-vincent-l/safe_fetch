@@ -52,7 +52,7 @@ defmodule SafeFetch.TestSite do
 
   def call(%{request_path: "/echo-headers"} = conn, _opts) do
     values =
-      for name <- ["host", "user-agent", "accept", "authorization", "cookie"] do
+      for name <- ["host", "user-agent", "accept", "x-api-key", "authorization", "cookie"] do
         "#{name}=#{conn |> get_req_header(name) |> List.first("")}"
       end
 

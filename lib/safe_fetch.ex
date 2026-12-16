@@ -7,6 +7,8 @@ defmodule SafeFetch do
 
     * only `http` and `https` URLs with a non-empty host and valid port are
       accepted;
+    * credentials headers (`Authorization`, `Proxy-Authorization`, `Cookie`) are
+      refused on cleartext `http://` requests;
     * the host is resolved once (IPv4 and IPv6), and the request is refused if
       *any* resolved address is private, loopback, link-local, CGNAT, multicast,
       documentation, or reserved — including cloud metadata (`169.254.169.254`),
@@ -14,9 +16,12 @@ defmodule SafeFetch do
     * the TCP/TLS connection is made directly to the validated IP address while
       preserving the original hostname for the `Host` header and TLS SNI /
       certificate verification (preventing DNS rebinding);
-    * OS DNS resolution is isolated in a killable process so `:timeout_ms`
-      strictly bounds the total request duration;
-    * every redirect target is re-validated up to `:max_redirects`;
+    * DNS resolution, TCP/TLS handshake, request sending, response reading, and
+      connection closing are strictly bounded by a single `:timeout_ms` deadline
+      in isolated worker processes whose lifetime is tied to the caller;
+    * every redirect target is strictly parsed and re-validated up to
+      `:max_redirects`, and only safe headers (`Accept`, `Accept-Encoding`,
+      `Accept-Language`, `User-Agent`) are forwarded across origins;
     * response bytes are streamed and capped at `:max_bytes`.
   """
 
@@ -25,10 +30,14 @@ defmodule SafeFetch do
   @default_max_redirects 5
   @default_user_agent "SafeFetch"
 
+  @cleartext_forbidden_headers ["authorization", "proxy-authorization", "cookie"]
+  @cross_origin_safe_headers ["accept", "accept-encoding", "accept-language", "user-agent"]
+
   @type header :: {String.t(), String.t()}
 
   @type error_reason ::
           :invalid_url
+          | :insecure_credentials
           | :forbidden_address
           | :unreachable
           | :too_large
@@ -50,18 +59,26 @@ defmodule SafeFetch do
   Fetches the response body at `url` over HTTP or HTTPS.
 
   Returns `{:ok, binary}` on HTTP `200`, or `{:error, reason}` where `reason`
-  is one of `:invalid_url`, `:forbidden_address`, `:unreachable`, `:too_large`,
-  `:timeout`, `:too_many_redirects`, or `{:http_status, status}`.
+  is one of `:invalid_url`, `:insecure_credentials`, `:forbidden_address`,
+  `:unreachable`, `:too_large`, `:timeout`, `:too_many_redirects`, or
+  `{:http_status, status}`.
+
+  Raises `ArgumentError` if `:max_bytes`, `:timeout_ms`, or `:max_redirects` is
+  provided with an invalid value.
 
   ## Options
 
-    * `:max_bytes` — maximum response body size in bytes (default `10_000_000`).
+    * `:max_bytes` — maximum response body size in bytes, positive integer
+      (default `10_000_000`).
     * `:timeout_ms` — total time budget in milliseconds across DNS resolution,
-      redirects, and body download (default `15_000`).
-    * `:max_redirects` — maximum number of redirects to follow (default `5`).
+      redirects, and body download, non-negative integer (default `15_000`).
+    * `:max_redirects` — maximum number of redirects to follow, non-negative
+      integer (default `5`).
     * `:headers` — list of `{name, value}` request headers (default `[]`). A
       default `{"user-agent", "SafeFetch"}` header is added unless the caller
-      provides one.
+      provides one. `Authorization`, `Proxy-Authorization`, and `Cookie` are
+      refused on cleartext `http://` URLs, and only safe headers are forwarded
+      across origins.
     * `:allowed_address?` — predicate `(:inet.ip_address() -> boolean())`
       deciding whether a resolved IP may be contacted (default
       `&SafeFetch.public_address?/1`).
@@ -78,15 +95,45 @@ defmodule SafeFetch do
   """
   @spec get(String.t() | term(), [option()]) :: {:ok, binary()} | {:error, error_reason()}
   def get(url, opts \\ []) do
-    max_redirects = Keyword.get(opts, :max_redirects, @default_max_redirects)
+    max_bytes = fetch_pos_integer(opts, :max_bytes, @default_max_bytes)
+    timeout_ms = fetch_non_neg_integer(opts, :timeout_ms, @default_timeout_ms)
+    max_redirects = fetch_non_neg_integer(opts, :max_redirects, @default_max_redirects)
 
     opts =
       opts
-      |> Keyword.put_new(:max_bytes, @default_max_bytes)
+      |> Keyword.put(:max_bytes, max_bytes)
       |> Keyword.put_new(:allowed_address?, &public_address?/1)
-      |> Keyword.put(:deadline, now_ms() + Keyword.get(opts, :timeout_ms, @default_timeout_ms))
+      |> Keyword.put(:deadline, now_ms() + timeout_ms)
 
     do_get(url, opts, max_redirects)
+  end
+
+  defp fetch_pos_integer(opts, key, default) do
+    case Keyword.fetch(opts, key) do
+      :error ->
+        default
+
+      {:ok, value} when is_integer(value) and value > 0 ->
+        value
+
+      {:ok, value} ->
+        raise ArgumentError,
+              "expected #{inspect(key)} to be a positive integer, got: #{inspect(value)}"
+    end
+  end
+
+  defp fetch_non_neg_integer(opts, key, default) do
+    case Keyword.fetch(opts, key) do
+      :error ->
+        default
+
+      {:ok, value} when is_integer(value) and value >= 0 ->
+        value
+
+      {:ok, value} ->
+        raise ArgumentError,
+              "expected #{inspect(key)} to be a non-negative integer, got: #{inspect(value)}"
+    end
   end
 
   defp do_get(_url, _opts, remaining_redirects) when remaining_redirects < 0,
@@ -94,6 +141,7 @@ defmodule SafeFetch do
 
   defp do_get(url, opts, remaining_redirects) do
     with {:ok, uri} <- parse(url),
+         :ok <- check_transport_headers(uri, opts),
          {:ok, address} <- resolve(uri.host, opts),
          {:ok, response} <- request(uri, address, opts) do
       case response do
@@ -106,11 +154,23 @@ defmodule SafeFetch do
     end
   end
 
+  defp check_transport_headers(%URI{scheme: "http"}, opts) do
+    headers = Keyword.get(opts, :headers, [])
+
+    if Enum.any?(headers, fn {name, _} ->
+         String.downcase(name) in @cleartext_forbidden_headers
+       end),
+       do: {:error, :insecure_credentials},
+       else: :ok
+  end
+
+  defp check_transport_headers(_uri, _opts), do: :ok
+
   defp follow_redirect(uri, location, opts, remaining_redirects) do
     case URI.new(String.trim(location)) do
       {:ok, rel} ->
         next_uri = URI.merge(uri, rel)
-        next_opts = maybe_strip_sensitive_headers(uri, next_uri, opts)
+        next_opts = maybe_filter_cross_origin_headers(uri, next_uri, opts)
         do_get(URI.to_string(next_uri), next_opts, remaining_redirects)
 
       {:error, _} ->
@@ -118,24 +178,27 @@ defmodule SafeFetch do
     end
   end
 
-  @sensitive_headers ["authorization", "proxy-authorization", "cookie"]
-
-  defp maybe_strip_sensitive_headers(from_uri, to_uri, opts) do
+  defp maybe_filter_cross_origin_headers(from_uri, to_uri, opts) do
     if same_origin?(from_uri, to_uri),
       do: opts,
-      else: Keyword.update(opts, :headers, [], &strip_sensitive_headers/1)
+      else: Keyword.update(opts, :headers, [], &filter_cross_origin_headers/1)
   end
 
-  defp strip_sensitive_headers(headers) do
-    Enum.reject(headers, fn {name, _value} -> String.downcase(name) in @sensitive_headers end)
+  defp filter_cross_origin_headers(headers) do
+    Enum.filter(headers, fn {name, _value} ->
+      String.downcase(name) in @cross_origin_safe_headers
+    end)
   end
 
   defp same_origin?(a, b) do
     a.scheme == b.scheme and
-      a.port == b.port and
+      effective_port(a) == effective_port(b) and
       is_binary(a.host) and is_binary(b.host) and
       String.downcase(a.host) == String.downcase(b.host)
   end
+
+  defp effective_port(%URI{port: port}) when is_integer(port), do: port
+  defp effective_port(%URI{scheme: scheme}), do: URI.default_port(scheme)
 
   defp parse(url) when is_binary(url) do
     case URI.new(String.trim(url)) do
@@ -168,8 +231,8 @@ defmodule SafeFetch do
   end
 
   # `:inet.getaddrs/3` forwards to the native OS resolver by default, which
-  # ignores its timeout argument on OTP; isolate the lookup in a killable
-  # process so `remaining(opts)` truly bounds DNS wait time.
+  # ignores its timeout argument on OTP; isolate the lookup in a guarded worker
+  # so `remaining(opts)` truly bounds DNS wait time and cleans up if caller dies.
   defp lookup_addrs(charlist, opts) do
     lookup = opts[:lookup] || (&:inet.getaddrs/3)
 
@@ -179,26 +242,31 @@ defmodule SafeFetch do
   end
 
   defp lookup_family(lookup, charlist, family, acc, opts) do
-    case remaining(opts) do
-      0 ->
-        {:halt, {:error, :timeout}}
+    timeout = remaining(opts)
+    call = fn -> lookup.(charlist, family, timeout) end
 
-      timeout ->
-        case timed_lookup(lookup, charlist, family, timeout) do
-          {:ok, addresses} -> {:cont, {:ok, acc ++ addresses}}
-          {:error, :timeout} -> {:halt, {:error, :timeout}}
-          {:error, _} -> {:cont, {:ok, acc}}
-        end
+    case run_bounded(call, timeout, {:error, :unreachable}) do
+      {:ok, addresses} -> {:cont, {:ok, acc ++ addresses}}
+      {:error, :timeout} -> {:halt, {:error, :timeout}}
+      {:error, _} -> {:cont, {:ok, acc}}
     end
   end
 
-  defp timed_lookup(lookup, charlist, family, timeout) do
+  # Runs `fun.()` in an isolated worker supervised by a tiny guardian process.
+  # Guarantees:
+  #   * strict return within `timeout` ms (even when OS DNS, TCP+TLS handshake,
+  #     request send, or TLS close would otherwise block longer);
+  #   * immediate worker termination if the caller dies;
+  #   * worker crashes are translated to `crash_result`.
+  defp run_bounded(_fun, 0, _crash_result), do: {:error, :timeout}
+
+  defp run_bounded(fun, timeout, crash_result) do
     caller = self()
     tag = make_ref()
 
-    {pid, ref} =
+    {guardian, ref} =
       spawn_monitor(fn ->
-        send(caller, {tag, lookup.(charlist, family, timeout)})
+        guardian_loop(caller, tag, fun, crash_result)
       end)
 
     receive do
@@ -206,20 +274,47 @@ defmodule SafeFetch do
         Process.demonitor(ref, [:flush])
         result
 
-      {:DOWN, ^ref, :process, ^pid, _reason} ->
-        {:error, :unreachable}
+      {:DOWN, ^ref, :process, ^guardian, _reason} ->
+        crash_result
     after
       timeout ->
-        kill_and_flush(pid, ref, tag)
+        send(guardian, {:cancel, tag})
+        flush_after_cancel(ref, tag)
         {:error, :timeout}
     end
   end
 
-  defp kill_and_flush(pid, ref, tag) do
-    Process.exit(pid, :kill)
+  defp guardian_loop(caller, tag, fun, crash_result) do
+    caller_ref = Process.monitor(caller)
+    me = self()
+    worker_tag = make_ref()
+
+    {worker, worker_ref} =
+      spawn_monitor(fn ->
+        send(me, {worker_tag, fun.()})
+      end)
 
     receive do
-      {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+      {^worker_tag, result} ->
+        Process.demonitor(worker_ref, [:flush])
+        send(caller, {tag, result})
+
+      {:DOWN, ^worker_ref, :process, ^worker, _reason} ->
+        send(caller, {tag, crash_result})
+
+      {:cancel, ^tag} ->
+        Process.exit(worker, :kill)
+
+      {:DOWN, ^caller_ref, :process, ^caller, _reason} ->
+        Process.exit(worker, :kill)
+    end
+  end
+
+  defp flush_after_cancel(ref, tag) do
+    receive do
+      {:DOWN, ^ref, :process, _pid, _reason} -> :ok
+    after
+      50 -> Process.demonitor(ref, [:flush])
     end
 
     receive do
@@ -238,6 +333,14 @@ defmodule SafeFetch do
   end
 
   defp request(uri, address, opts) do
+    run_bounded(
+      fn -> do_request(uri, address, opts) end,
+      remaining(opts),
+      {:error, :unreachable}
+    )
+  end
+
+  defp do_request(uri, address, opts) do
     scheme = scheme_atom(uri.scheme)
     path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
     inet6 = tuple_size(address) == 8
@@ -252,9 +355,17 @@ defmodule SafeFetch do
              {:ok, conn, ref} <- Mint.HTTP.request(conn, "GET", path, headers, nil) do
           receive_response(conn, ref, %{status: nil, headers: [], data: [], size: 0}, opts)
         else
-          {:error, conn, _error} -> close(conn, {:error, :unreachable})
-          {:error, %Mint.TransportError{reason: :timeout}} -> {:error, :timeout}
-          {:error, _error} -> {:error, :unreachable}
+          {:error, conn, %Mint.TransportError{reason: :timeout}} ->
+            close(conn, {:error, :timeout})
+
+          {:error, conn, _error} ->
+            close(conn, {:error, :unreachable})
+
+          {:error, %Mint.TransportError{reason: :timeout}} ->
+            {:error, :timeout}
+
+          {:error, _error} ->
+            {:error, :unreachable}
         end
     end
   end
@@ -277,7 +388,7 @@ defmodule SafeFetch do
       hostname: host,
       mode: :passive,
       protocols: [:http1],
-      transport_opts: [timeout: timeout, inet6: inet6]
+      transport_opts: [timeout: timeout, send_timeout: timeout, inet6: inet6]
     )
   end
 
@@ -309,8 +420,10 @@ defmodule SafeFetch do
     end
   end
 
+  # Reset headers on each status line so informational responses (e.g. 103 Early
+  # Hints) cannot leak headers such as `Location` into the final response.
   defp response({:status, ref, status}, {:cont, acc}, ref, _opts),
-    do: {:cont, {:cont, %{acc | status: status}}}
+    do: {:cont, {:cont, %{acc | status: status, headers: []}}}
 
   defp response({:headers, ref, headers}, {:cont, acc}, ref, _opts),
     do: {:cont, {:cont, %{acc | headers: acc.headers ++ headers}}}

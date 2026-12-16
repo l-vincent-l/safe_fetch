@@ -49,7 +49,7 @@ defmodule SafeFetch.MixProject do
 
   defp deps do
     [
-      {:mint, "~> 1.6"},
+      {:mint, ">= 1.6.1 and < 2.0.0"},
       {:bandit, "~> 1.5", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}

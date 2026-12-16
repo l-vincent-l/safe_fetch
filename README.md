@@ -20,9 +20,11 @@ connection pools:
 - **Bounded DNS resolution:** isolates OS resolver lookups in a killable
   process so `:timeout_ms` strictly bounds the whole request, including DNS.
 - **Checked redirects:** every redirect target is strictly parsed and
-  re-validated (scheme, DNS, and IP) up to `:max_redirects` (default `5`), and
-  sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`) are
-  stripped on cross-origin redirects.
+  re-validated (scheme, DNS, and IP) up to `:max_redirects` (default `5`),
+  credentials headers (`Authorization`, `Proxy-Authorization`, `Cookie`) are
+  refused on cleartext `http://` URLs, and only safe headers (`Accept`,
+  `Accept-Encoding`, `Accept-Language`, `User-Agent`) are forwarded across
+  origins.
 - **Streaming size & time caps:** aborts as soon as `:max_bytes` or
   `:timeout_ms` is exceeded.
 
@@ -33,10 +35,12 @@ Add `safe_fetch` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:safe_fetch, "~> 0.1.0"}
+    {:safe_fetch, github: "l-vincent-l/safe_fetch"}
   ]
 end
 ```
+
+Once published to Hex, you can use `{:safe_fetch, "~> 0.1.0"}`.
 
 ## Usage
 
@@ -47,8 +51,8 @@ case SafeFetch.get(url, max_bytes: 5_000_000, timeout_ms: 10_000) do
     body
 
   {:error, reason} ->
-    # :invalid_url | :forbidden_address | :unreachable | :too_large |
-    # :timeout | :too_many_redirects | {:http_status, status}
+    # :invalid_url | :insecure_credentials | :forbidden_address | :unreachable |
+    # :too_large | :timeout | :too_many_redirects | {:http_status, status}
     {:error, reason}
 end
 ```

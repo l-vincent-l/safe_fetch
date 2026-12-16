@@ -1,8 +1,6 @@
 defmodule SafeFetchTest do
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
-
   alias SafeFetch.TestSite
 
   doctest SafeFetch
@@ -16,6 +14,12 @@ defmodule SafeFetchTest do
   defp loopback_v6_only(address), do: SafeFetch.public_address?(address)
 
   defp get(url, opts \\ []), do: SafeFetch.get(url, [allowed_address?: &loopback_only/1] ++ opts)
+
+  defp timed(fun) do
+    start = System.monotonic_time(:millisecond)
+    result = fun.()
+    {result, System.monotonic_time(:millisecond) - start}
+  end
 
   describe "public_address?/1" do
     test "refuses private, loopback, link-local, CGNAT, multicast, docs, and reserved addresses" do
@@ -120,7 +124,35 @@ defmodule SafeFetchTest do
     end
   end
 
-  describe "get/2 SSRF guards" do
+  describe "get/2 option validation and SSRF guards" do
+    test "validates max_bytes, timeout_ms, and max_redirects options" do
+      for invalid_opts <- [
+            [max_bytes: nil],
+            [max_bytes: 0],
+            [max_bytes: -10],
+            [max_bytes: "100"],
+            [timeout_ms: nil],
+            [timeout_ms: -1],
+            [max_redirects: nil],
+            [max_redirects: -1]
+          ] do
+        assert_raise ArgumentError, fn ->
+          SafeFetch.get("http://example.com/", invalid_opts)
+        end
+      end
+    end
+
+    test "refuses credential headers over cleartext HTTP" do
+      for header <- [
+            {"Authorization", "Bearer secret"},
+            {"Proxy-Authorization", "Basic abc"},
+            {"Cookie", "session=xyz"}
+          ] do
+        assert SafeFetch.get("http://93.184.216.34/", headers: [header]) ==
+                 {:error, :insecure_credentials}
+      end
+    end
+
     test "allows only http and https URLs" do
       for url <- [
             "ftp://example.com/a.png",
@@ -235,12 +267,10 @@ defmodule SafeFetchTest do
     test "returns :unreachable for an unresolvable host or a crashing resolver" do
       assert SafeFetch.get("http://safefetch-nowhere.invalid/a.png") == {:error, :unreachable}
 
-      crashing_lookup = fn _host, _family, _timeout -> raise "resolver boom" end
+      crashing_lookup = fn _host, _family, _timeout -> exit(:resolver_boom) end
 
-      capture_log(fn ->
-        assert SafeFetch.get("http://crash-dns.invalid/a.png", lookup: crashing_lookup) ==
-                 {:error, :unreachable}
-      end)
+      assert SafeFetch.get("http://crash-dns.invalid/a.png", lookup: crashing_lookup) ==
+               {:error, :unreachable}
     end
 
     test "times out before DNS resolution when no time budget remains" do
@@ -248,17 +278,47 @@ defmodule SafeFetchTest do
                {:error, :timeout}
     end
 
-    test "bounds a hanging DNS resolver to the remaining time budget" do
+    test "bounds a hanging DNS resolver to the remaining time budget and kills it if caller dies" do
       hanging_lookup = fn _host, _family, _timeout ->
         receive do
           :never -> :ok
         end
       end
 
-      assert SafeFetch.get("http://slow-dns.invalid/a.png",
-               timeout_ms: 50,
-               lookup: hanging_lookup
-             ) == {:error, :timeout}
+      {result, elapsed_ms} =
+        timed(fn ->
+          SafeFetch.get("http://slow-dns.invalid/a.png",
+            timeout_ms: 50,
+            lookup: hanging_lookup
+          )
+        end)
+
+      assert result == {:error, :timeout}
+      assert elapsed_ms < 400
+
+      # Verify that killing the caller terminates the hanging DNS worker too
+      test_pid = self()
+
+      tracked_lookup = fn _host, _family, _timeout ->
+        send(test_pid, {:worker_pid, self()})
+
+        receive do
+          :never -> :ok
+        end
+      end
+
+      caller =
+        spawn(fn ->
+          SafeFetch.get("http://slow-dns.invalid/a.png",
+            timeout_ms: 5_000,
+            lookup: tracked_lookup
+          )
+        end)
+
+      assert_receive {:worker_pid, worker_pid}, 1_000
+      worker_ref = Process.monitor(worker_pid)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker_pid, :killed}, 1_000
     end
   end
 
@@ -295,28 +355,63 @@ defmodule SafeFetchTest do
       assert body =~ "user-agent=CustomApp/1.0|accept=application/json|"
     end
 
-    test "keeps sensitive headers on same-origin redirects and strips them cross-origin", %{
-      site: site1
-    } do
+    test "keeps custom headers on same-origin redirects and allowlists only safe headers cross-origin",
+         %{site: site1} do
       site2 = TestSite.start()
+      %{port: port1} = URI.new!(site1)
 
       headers = [
-        {"Authorization", "Bearer secret-token"},
-        {"Cookie", "sid=abc"},
-        {"Accept", "text/plain"}
+        {"X-API-Key", "secret-api-key"},
+        {"Accept", "text/plain"},
+        {"User-Agent", "CustomApp/1.0"}
       ]
 
+      # Same-origin relative redirect keeps X-API-Key
       assert {:ok, same_origin} =
                get("#{site1}/redirect?to=/echo-headers", headers: headers)
 
-      assert same_origin =~ "accept=text/plain|authorization=Bearer secret-token|cookie=sid=abc"
+      assert same_origin =~ "user-agent=CustomApp/1.0|accept=text/plain|x-api-key=secret-api-key|"
 
+      # Same-origin protocol-relative redirect keeps X-API-Key
+      proto_rel = URI.encode_www_form("//127.0.0.1:#{port1}/echo-headers")
+
+      assert {:ok, same_proto_rel} =
+               get("#{site1}/redirect?to=#{proto_rel}", headers: headers)
+
+      assert same_proto_rel =~ "x-api-key=secret-api-key|"
+
+      # Cross-origin redirect drops X-API-Key while keeping Accept and User-Agent
       target = URI.encode_www_form("#{site2}/echo-headers")
 
       assert {:ok, cross_origin} =
                get("#{site1}/redirect?to=#{target}", headers: headers)
 
-      assert cross_origin =~ "accept=text/plain|authorization=|cookie="
+      assert cross_origin =~ "user-agent=CustomApp/1.0|accept=text/plain|x-api-key=|"
+    end
+
+    test "ignores headers from 1xx informational responses before final redirect", %{site: site} do
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+      {:ok, port} = :inet.port(listen)
+
+      task =
+        Task.async(fn ->
+          {:ok, client} = :gen_tcp.accept(listen, 2_000)
+          {:ok, _req} = :gen_tcp.recv(client, 0, 2_000)
+
+          response =
+            "HTTP/1.1 103 Early Hints\r\n" <>
+              "Location: http://169.254.169.254/latest/meta-data/\r\n\r\n" <>
+              "HTTP/1.1 302 Found\r\n" <>
+              "Location: #{site}/hello\r\n" <>
+              "Content-Length: 0\r\n\r\n"
+
+          :ok = :gen_tcp.send(client, response)
+          :gen_tcp.close(client)
+          :gen_tcp.close(listen)
+        end)
+
+      assert get("http://127.0.0.1:#{port}/") == {:ok, "hello world"}
+      Task.await(task)
     end
 
     test "follows 301, 302, 303, 307, 308 redirects and handles missing Location", %{site: site} do
@@ -345,11 +440,16 @@ defmodule SafeFetchTest do
       assert get("#{site}/large", max_bytes: 50_000) == {:error, :too_large}
     end
 
-    test "enforces cumulative timeout across redirects and slow responses", %{site: site} do
-      assert get("#{site}/slow", timeout_ms: 200) == {:error, :timeout}
+    test "enforces cumulative timeout across redirects and slow responses promptly", %{site: site} do
+      {slow_result, slow_ms} = timed(fn -> get("#{site}/slow", timeout_ms: 200) end)
+      assert slow_result == {:error, :timeout}
+      assert slow_ms < 600
 
-      assert get("#{site}/redirect-chain?left=4&delay_ms=60", timeout_ms: 150) ==
-               {:error, :timeout}
+      {chain_result, chain_ms} =
+        timed(fn -> get("#{site}/redirect-chain?left=4&delay_ms=100", timeout_ms: 150) end)
+
+      assert chain_result == {:error, :timeout}
+      assert chain_ms < 400
     end
 
     test "returns {:http_status, status} on non-200 responses", %{site: site} do
