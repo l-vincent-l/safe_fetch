@@ -35,12 +35,10 @@ Add `safe_fetch` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:safe_fetch, github: "l-vincent-l/safe_fetch"}
+    {:safe_fetch, "~> 0.1.0"}
   ]
 end
 ```
-
-Once published to Hex, you can use `{:safe_fetch, "~> 0.1.0"}`.
 
 ## Usage
 
