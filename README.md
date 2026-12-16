@@ -19,8 +19,10 @@ connection pools:
   certificate verification.
 - **Bounded DNS resolution:** isolates OS resolver lookups in a killable
   process so `:timeout_ms` strictly bounds the whole request, including DNS.
-- **Checked redirects:** every redirect target is re-validated (scheme, DNS,
-  and IP) up to `:max_redirects` (default `5`).
+- **Checked redirects:** every redirect target is strictly parsed and
+  re-validated (scheme, DNS, and IP) up to `:max_redirects` (default `5`), and
+  sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`) are
+  stripped on cross-origin redirects.
 - **Streaming size & time caps:** aborts as soon as `:max_bytes` or
   `:timeout_ms` is exceeded.
 

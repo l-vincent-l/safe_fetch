@@ -98,13 +98,43 @@ defmodule SafeFetch do
          {:ok, response} <- request(uri, address, opts) do
       case response do
         {:redirect, location} ->
-          next_url = uri |> URI.merge(location) |> URI.to_string()
-          do_get(next_url, opts, remaining_redirects - 1)
+          follow_redirect(uri, location, opts, remaining_redirects - 1)
 
         {:ok, data} ->
           {:ok, data}
       end
     end
+  end
+
+  defp follow_redirect(uri, location, opts, remaining_redirects) do
+    case URI.new(String.trim(location)) do
+      {:ok, rel} ->
+        next_uri = URI.merge(uri, rel)
+        next_opts = maybe_strip_sensitive_headers(uri, next_uri, opts)
+        do_get(URI.to_string(next_uri), next_opts, remaining_redirects)
+
+      {:error, _} ->
+        {:error, :invalid_url}
+    end
+  end
+
+  @sensitive_headers ["authorization", "proxy-authorization", "cookie"]
+
+  defp maybe_strip_sensitive_headers(from_uri, to_uri, opts) do
+    if same_origin?(from_uri, to_uri),
+      do: opts,
+      else: Keyword.update(opts, :headers, [], &strip_sensitive_headers/1)
+  end
+
+  defp strip_sensitive_headers(headers) do
+    Enum.reject(headers, fn {name, _value} -> String.downcase(name) in @sensitive_headers end)
+  end
+
+  defp same_origin?(a, b) do
+    a.scheme == b.scheme and
+      a.port == b.port and
+      is_binary(a.host) and is_binary(b.host) and
+      String.downcase(a.host) == String.downcase(b.host)
   end
 
   defp parse(url) when is_binary(url) do
@@ -338,13 +368,24 @@ defmodule SafeFetch do
       true
   """
   @spec public_address?(:inet.ip_address() | term()) :: boolean()
-  def public_address?({_, _, _, _} = address), do: not reserved_ipv4?(address)
+  def public_address?({a, b, c, d} = address)
+      when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255,
+      do: not reserved_ipv4?(address)
 
   # ::ffff:a.b.c.d (mapped), 64:ff9b::a.b.c.d (NAT64)
-  def public_address?({0, 0, 0, 0, 0, 0xFFFF, ab, cd}), do: public_address?(ipv4(ab, cd))
-  def public_address?({0x64, 0xFF9B, 0, 0, 0, 0, ab, cd}), do: public_address?(ipv4(ab, cd))
+  def public_address?({0, 0, 0, 0, 0, 0xFFFF, ab, cd})
+      when ab in 0..0xFFFF and cd in 0..0xFFFF,
+      do: public_address?(ipv4(ab, cd))
 
-  def public_address?({_, _, _, _, _, _, _, _} = address), do: public_ipv6?(address)
+  def public_address?({0x64, 0xFF9B, 0, 0, 0, 0, ab, cd})
+      when ab in 0..0xFFFF and cd in 0..0xFFFF,
+      do: public_address?(ipv4(ab, cd))
+
+  def public_address?({a, b, c, d, e, f, g, h} = address)
+      when a in 0..0xFFFF and b in 0..0xFFFF and c in 0..0xFFFF and d in 0..0xFFFF and
+             e in 0..0xFFFF and f in 0..0xFFFF and g in 0..0xFFFF and h in 0..0xFFFF,
+      do: public_ipv6?(address)
+
   def public_address?(_address), do: false
 
   @reserved_ipv4_cidrs [
